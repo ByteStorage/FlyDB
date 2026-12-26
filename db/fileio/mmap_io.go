@@ -4,14 +4,16 @@ import (
 	"errors"
 	"github.com/edsrzf/mmap-go"
 	"os"
+	"sync"
 )
 
 type MMapIO struct {
-	fd       *os.File  // system file descriptor
-	data     mmap.MMap // the mapping area corresponding to the file
-	dirty    bool      // has changed
-	offset   int64     // next write location
-	fileSize int64     // max file size
+	mu       sync.Mutex // guards data, dirty and offset; Sync runs from a background goroutine
+	fd       *os.File   // system file descriptor
+	data     mmap.MMap  // the mapping area corresponding to the file
+	dirty    bool       // has changed
+	offset   int64      // next write location
+	fileSize int64      // max file size
 }
 
 // NewMMapIOManager Initialize Mmap IO
@@ -47,11 +49,15 @@ func NewMMapIOManager(fileName string, fileSize int64) (*MMapIO, error) {
 
 // Read Copy data from the mapping area to byte slice
 func (mio *MMapIO) Read(b []byte, offset int64) (int, error) {
+	mio.mu.Lock()
+	defer mio.mu.Unlock()
 	return copy(b, mio.data[offset:]), nil
 }
 
 // Write Copy data from byte slice to the mapping area
 func (mio *MMapIO) Write(b []byte) (int, error) {
+	mio.mu.Lock()
+	defer mio.mu.Unlock()
 	oldOffset := mio.offset
 	newOffset := mio.offset + int64(len(b))
 	if newOffset > mio.fileSize {
@@ -65,6 +71,13 @@ func (mio *MMapIO) Write(b []byte) (int, error) {
 
 // Sync Synchronize data from memory to disk
 func (mio *MMapIO) Sync() error {
+	mio.mu.Lock()
+	defer mio.mu.Unlock()
+	return mio.sync()
+}
+
+// sync must be called with mio.mu held.
+func (mio *MMapIO) sync() error {
 	if !mio.dirty {
 		return nil
 	}
@@ -79,10 +92,12 @@ func (mio *MMapIO) Sync() error {
 
 // Close file
 func (mio *MMapIO) Close() (err error) {
+	mio.mu.Lock()
+	defer mio.mu.Unlock()
 	if err = mio.fd.Truncate(mio.offset); err != nil {
 		return err
 	}
-	if err = mio.Sync(); err != nil {
+	if err = mio.sync(); err != nil {
 		return err
 	}
 	if err = mio.UnMap(); err != nil {
@@ -93,6 +108,8 @@ func (mio *MMapIO) Close() (err error) {
 
 // Size return the size of current file
 func (mio *MMapIO) Size() (int64, error) {
+	mio.mu.Lock()
+	defer mio.mu.Unlock()
 	return mio.offset, nil
 }
 
